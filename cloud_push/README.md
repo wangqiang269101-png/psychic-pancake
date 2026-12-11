@@ -1,6 +1,6 @@
 # 每日利润云端推送（GitHub Actions）
 
-本目录提供**不依赖本机在线**的利润播报方案：由 GitHub Actions 全天约每 1.5 小时检查一次（北京时间 00:00–22:30，所有日期），数据更新后自动推送企业微信（文本 + 图片）。
+本目录提供**不依赖本机前台操作**的利润播报方案：由 GitHub Actions 全天约每 1.5 小时检查一次（北京时间 00:00–22:30），数据更新后自动推送企业微信（文本 + 图片）。
 
 调度（UTC cron，对应北京时间）：
 
@@ -9,101 +9,79 @@
 
 ## 能力说明
 
-- 数据抓取：
-  - `http_json`（推荐）：从可访问的 JSON API 拉取利润数据
-  - `powerbi_scrape`（备选）：无 API 时，尝试从 Power BI 页面抓取网络 JSON 响应
-  - `auto`：优先 `http_json`，失败后回退 `powerbi_scrape`
-- 消息发送：
-  - 企业微信 `markdown` 文本
-  - 企业微信 `image`（`base64 + md5`）
-- 去重与防重复：
-  - 对“数据日期 + 关键利润值 + 区域明细”计算指纹
-  - 指纹未变化则跳过推送
-- 稳定性：
-  - HTTP 和企业微信发送均有指数退避重试
-  - 关键日志输出到 Actions 日志
-  - 状态文件通过 Actions cache 持久化
+- 数据抓取：`powerbi_scrape`（Playwright + `POWERBI_STORAGE_STATE_B64`），含区域与城市下钻
+- 去重：数据指纹不变则 `skip`（不算失败）
+- 失败告警：硬失败会向企业微信发送根因摘要（认证失效 / 字段解析 / 发送失败等）
+- Keepalive：每周仓库活动 + 本机 monitor 自动 re-enable，避免 `disabled_inactivity` 静默停推
 
-## 数据格式要求
-
-支持以下结构之一：
-
-- `results[0].tables[0].rows`
-- `rows`
-- `value`
-- 或直接是行数组
-
-行中必须包含“公司”汇总行（`类型=公司`），并包含字段：
-
-- `日期`
-- `当日总利润` / `当日外卖利润` / `当日团购利润`
-- `月累计总利润` / `月累计外卖利润` / `月累计团购利润`
-- 可选：`本月预计总利润` / `本月预计外卖利润` / `本月预计团购利润`
-
-另需至少一行 `类型=区域` 数据用于区域榜单。
-
-## GitHub 配置
-
-工作流文件：`.github/workflows/daily-profit-push.yml`
-
-### 必填 Secrets
+## 必填 Secrets
 
 - `WECOM_WEBHOOK`：企业微信机器人 webhook
-- `PROFIT_DATA_JSON_URL`：利润数据 JSON 接口地址（推荐）
+- `POWERBI_STORAGE_STATE_B64`：Playwright storage state（cookies）的 base64
+- `PROFIT_DATA_JSON_URL`：可选备用 HTTP JSON
 
-### 可选 Secrets
+**禁止**把上述 Secret 写入仓库文件或提交到 git。
 
-- `PROFIT_DATA_JSON_HEADERS`：JSON 字符串格式请求头，例如：
-  - `{"Authorization":"Bearer xxx","x-api-key":"xxx"}`
+## 本机无头刷新 Cookie（推荐）
 
-### 可选 Repository Variables
-
-- `POWERBI_REPORT_URL`（默认已内置）
-- `TARGET_DATA_LAG_DAYS`（默认 `2`）
-- `MAX_DATA_LAG_DAYS`（默认 `2`）
-- `WECOM_MAX_ATTEMPTS`（默认 `4`）
-- `WECOM_TIMEOUT_SECONDS`（默认 `30`）
-- `WECOM_RETRY_BASE_SECONDS`（默认 `1.5`）
-
-## 首次上线步骤
-
-1. 将 `cloud_push` 目录与 workflow 推送到仓库默认分支。
-2. 在仓库 Settings -> Secrets and variables 中配置上面参数。
-3. 手动触发 workflow（`workflow_dispatch`）先执行一次 `dry_run=true`。
-4. 查看 artifact 中生成的 `profit-report-*.png` 和 `message-*.md`。
-5. 再手动触发一次 `dry_run=false` 完成真实推送验证。
-
-## 本地验证
-
-安装依赖：
+前置：Chrome **已登录** Power BI（不必把窗口弹到前台；后台有有效会话即可）。
 
 ```bash
-python3 -m pip install -r cloud_push/requirements.txt
+# 从 Chrome Cookie DB 无头导出并更新 GitHub Secret，再本地 headless 验证抓取
+./scripts/refresh_powerbi_secret_headless.sh
 ```
 
-样例 dry-run（不发企业微信）：
+旧版带 GUI 轮询的脚本仅作兼容，日常请用 headless 版本，避免抢占桌面。
+
+## 本机监控（防再停推）
 
 ```bash
-python3 cloud_push/profit_cloud_push.py --source sample --dry-run --force
+# 检查 workflow 是否被 disabled_inactivity；若是则自动 enable 并告警
+# 可选：AUTO_REFRESH_COOKIE=1 时顺带无头刷新 Cookie
+./scripts/monitor_profit_push.sh
 ```
 
-真实发送示例（需要环境变量）：
+建议用 launchd 每 6 小时跑一次（本机开机时生效）。安装示例：
 
 ```bash
-export WECOM_WEBHOOK="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx"
-export PROFIT_DATA_JSON_URL="https://your-api/profit/latest.json"
-python3 cloud_push/profit_cloud_push.py --source http_json
+SUPPORT="$HOME/Library/Application Support/profit-push"
+cp "$SUPPORT/github-cloud/scripts/com.wangyongqiang.profit-push-monitor.plist" \
+  "$HOME/Library/LaunchAgents/"
+launchctl unload "$HOME/Library/LaunchAgents/com.wangyongqiang.profit-push-monitor.plist" 2>/dev/null || true
+launchctl load "$HOME/Library/LaunchAgents/com.wangyongqiang.profit-push-monitor.plist"
 ```
+
+## 手动触发真实推送
+
+```bash
+gh workflow run daily-profit-push.yml -R wangqiang269101-png/psychic-pancake \
+  -f source_mode=powerbi_scrape -f dry_run=false
+```
+
+成功日志应出现 `"event": "sent_ok"`（或指纹未变时的 `"event": "skip"`）。`sample` 数据源在云端被禁止。
 
 ## 故障排查
 
-- `missing PROFIT_DATA_JSON_URL`：
-  - 未配置数据接口，补充 `PROFIT_DATA_JSON_URL`。
-- `report date is ... but expected ...`：
-  - 数据尚未更新到目标日期，脚本会自动跳过。
-- `payload fingerprint unchanged`：
-  - 数据未变化，去重逻辑生效。
-- `WeCom send failed`：
-  - 检查 webhook 是否有效、机器人是否开启、网络是否可达。
-- `powerbi_scrape` 失败：
-  - GitHub 环境中 Power BI 认证通常受限，建议改用 `http_json` 稳定接口。
+| 现象 | 处理 |
+| --- | --- |
+| workflow `disabled_inactivity` | `gh api -X PUT repos/<owner>/<repo>/actions/workflows/<id>/enable`；确认 keepalive / 本机 monitor 在跑 |
+| 认证 / Cookie 过期 | 本机 Chrome 保持 Power BI 登录后执行 `refresh_powerbi_secret_headless.sh` |
+| `权责总利润(万) (Blank)` | 报表当日 KPI 尚未刷新，属间歇性；硬失败会告警，下个 schedule 重试 |
+| 指纹 skip | 数据未变，属正常去重，不是停推 |
+| 城市数 = 0 | 检查矩阵字段别名（`总利润(万)` / `权责总利润(万)`）与 `REQUIRE_CITY_DETAILS` |
+
+## 本地验证（headless）
+
+```bash
+python3 -m pip install -r cloud_push/requirements.txt
+python3 -m playwright install chromium
+export POWERBI_STORAGE_STATE_B64="$(cat "$HOME/Library/Application Support/profit-push/powerbi_storage_state.b64")"
+export PLAYWRIGHT_BROWSERS_PATH="$HOME/Library/Caches/ms-playwright"
+python3 - <<'PY'
+from cloud_push.powerbi_scraper import scrape_powerbi_payload
+rows = scrape_powerbi_payload(
+  "https://app.powerbi.com/reportEmbed?reportId=aa5bfe1a-b218-4be5-83e3-ce61bfd8d6c2&autoAuth=true&ctid=7c792a97-2300-4444-aa97-172fed9b0501"
+)
+print("rows", len(rows))
+PY
+```

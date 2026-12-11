@@ -827,7 +827,27 @@ def run() -> int:
         log("skip", reason=str(exc))
         return 0
     except Exception as exc:  # noqa: BLE001
-        log("error", error=str(exc), traceback=traceback.format_exc()[:4000])
+        err_text = str(exc)
+        log("error", error=err_text, traceback=traceback.format_exc()[:4000])
+        # Best-effort failure alert so hard errors are not silent (skip/dedupe is not alerted).
+        if webhook and not args.dry_run:
+            summary = err_text[:220]
+            lowered = summary.lower()
+            if any(k in lowered for k in ("cookie", "storage state", "login", "microsoftonline", "认证")):
+                summary = "Power BI 认证/Cookie 失效或会话过期：" + summary
+            try:
+                send_wecom_markdown(
+                    webhook,
+                    (
+                        "## 每日利润推送失败\n"
+                        f"> 根因：{summary}\n"
+                        "> 说明：本次为硬失败（非指纹 skip）。请检查 Actions 日志，"
+                        "必要时无头执行 `scripts/refresh_powerbi_secret_headless.sh`。"
+                    ),
+                )
+                log("failure_alert_sent")
+            except Exception as alert_exc:  # noqa: BLE001
+                log("failure_alert_failed", error=str(alert_exc)[:300])
         return 1
 
 
